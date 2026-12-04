@@ -174,7 +174,17 @@ module Openapi
       helpers do
         def get_projects(new_datasets)
           filtered_rows = new_datasets.map do |row|
-            row.to_h.merge(label: ShortenedLabel.normalize_label(row[:label]))
+            label = ShortenedLabel.normalize_label(row[:label])
+            begin
+              label = TpcSoftwareMetricServer.normalize_repo_url(label)
+            rescue GraphQL::ExecutionError
+              error!(I18n.t('tpc.software_code_url_invalid'), 400)
+            end
+            version_number = row[:versionNumber] || row['versionNumber'] || row[:version_number]
+            if version_number.present? && (!version_number.to_s.match?(Common::SAFE_VERSION_NUMBER) || version_number.to_s.include?('..'))
+              error!(I18n.t('tpc.software_code_url_invalid'), 400)
+            end
+            row.to_h.merge(label: label, 'versionNumber' => version_number, versionNumber: version_number)
           end
           raise ValidateFailed.new(I18n.t('lab_models.invalid_dataset')) if filtered_rows.blank?
           filtered_rows
@@ -281,7 +291,15 @@ module Openapi
         end
         post :statusQuery do
           label = ShortenedLabel.normalize_label(params[:label])
+          begin
+            label = TpcSoftwareMetricServer.normalize_repo_url(label)
+          rescue GraphQL::ExecutionError
+            error!(I18n.t('tpc.software_code_url_invalid'), 400)
+          end
           version_number = params[:versionNumber]
+          if version_number.present? && (!version_number.to_s.match?(Common::SAFE_VERSION_NUMBER) || version_number.to_s.include?('..'))
+            error!(I18n.t('tpc.software_code_url_invalid'), 400)
+          end
           unless is_primary_domain?
             # 镜像站：转发请求到主站对应的 statusQuery 接口
             result = forward_request_to_main_site!('/api/v2/financeStandardProjectVersion/statusQuery')

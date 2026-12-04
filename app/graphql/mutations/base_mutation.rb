@@ -14,6 +14,20 @@ module Mutations
       raise GraphQL::ExecutionError.new I18n.t('users.require_login') if current_user.blank?
     end
 
+    def custom_analyze_rate_limit!(current_user)
+      login_required!(current_user)
+      key = "user:#{current_user.id}"
+      period = Common::CUSTOM_ANALYZE_RATE_PERIOD
+      limit = Common::CUSTOM_ANALYZE_RATE_LIMIT
+      cache_key = "rate_limit:custom_analyze:#{key}:#{Time.now.to_i / period}"
+      count = Rails.cache.fetch(cache_key, expires_in: period) { 0 }
+      count += 1
+      Rails.cache.write(cache_key, count, expires_in: period)
+      return if count <= limit
+
+      raise GraphQL::ExecutionError.new I18n.t('lab_models.reaching_daily_limit')
+    end
+
     def validate_tpc!(current_user)
       login_required!(current_user)
       return if current_user&.is_tpc?

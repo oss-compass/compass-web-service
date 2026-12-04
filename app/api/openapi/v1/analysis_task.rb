@@ -6,6 +6,8 @@ module Openapi
       format :json
       prefix :api
 
+      helpers Openapi::SharedParams::RepoUrl
+
       before do
         auth_header = headers['Authorization']
         token_match = auth_header&.match(/Bearer\s+(.+)/)
@@ -26,10 +28,8 @@ module Openapi
           level = json['level'] || 'repo'
           label = ShortenedLabel.normalize_label(label)
           if level == 'repo'
-            uri = Addressable::URI.parse(label)
-            unless Common::SUPPORT_DOMAINS.include?(uri&.normalized_host)
-              return error!(I18n.t('analysis.validation.not_support', source: label), 400)
-            end
+            # ADMIN token 泄露后仍不能注入 `;cmd` 等脏 label
+            label = normalize_incoming_repo_url!(label)
             ::Subject.find_or_create_by(label: label, level: 'repo') do |subject|
               subject.level = 'repo'
               subject.status = ::Subject::PENDING

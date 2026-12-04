@@ -13,6 +13,10 @@ module Common
   ECHARTS_TPC_SERVER = ENV.fetch('ECHARTS_TPC_SERVER') { 'http://localhost:8766' }
   SUPPORT_DOMAINS = ['gitee.com', 'github.com', 'raw.githubusercontent.com','gitcode.com']
   SUPPORT_DOMAIN_NAMES = ['gitee', 'github','gitcode']
+  # Worker 侧会把 version 拼进 git --branch；只允许常见 tag/branch 字符。
+  SAFE_VERSION_NUMBER = /\A[A-Za-z0-9][A-Za-z0-9._\/-]*\z/
+  CUSTOM_ANALYZE_RATE_LIMIT = ENV.fetch('CUSTOM_ANALYZE_RATE_LIMIT', '60').to_i
+  CUSTOM_ANALYZE_RATE_PERIOD = ENV.fetch('CUSTOM_ANALYZE_RATE_PERIOD', '3600').to_i
   BOT_NAME = ENV.fetch('BOT_NAME') { 'compass-bot' }
   BOT_EMAIL = ENV.fetch('BOT_EMAIL') { 'compass-bot@gitee.com' }
   GITEE_REPO = ENV.fetch('GITEE_WORKFLOW_REPO')
@@ -28,6 +32,28 @@ module Common
 
   def extract_domain(url)
     Addressable::URI.parse(url)&.normalized_host
+  end
+
+  def safe_version_number?(value)
+    value.present? && value.match?(SAFE_VERSION_NUMBER) && !value.include?('..')
+  end
+
+  # 入队前强制规范化仓库 URL（复用 TPC 白名单）；非法输入返回 nil。
+  def strict_normalize_repo_url(url)
+    TpcSoftwareMetricServer.normalize_repo_url(url)
+  rescue GraphQL::ExecutionError, Addressable::URI::InvalidURIError, TypeError
+    nil
+  end
+
+  # GraphQL/内部触发自定义分析的简易限流（按用户或任意 key）。
+  def check_custom_analyze_rate_limit!(owner_key, limit: CUSTOM_ANALYZE_RATE_LIMIT, period: CUSTOM_ANALYZE_RATE_PERIOD)
+    key = "rate_limit:custom_analyze:#{owner_key}:#{Time.now.to_i / period}"
+    count = Rails.cache.fetch(key, expires_in: period) { 0 }
+    count += 1
+    Rails.cache.write(key, count, expires_in: period)
+    return if count <= limit
+
+    raise GraphQL::ExecutionError, I18n.t('lab_models.reaching_daily_limit')
   end
 
   def quote_mark(message)

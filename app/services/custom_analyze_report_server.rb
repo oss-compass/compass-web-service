@@ -24,7 +24,7 @@ class CustomAnalyzeReportServer
   end
 
   def project_urls
-    report.dataset.items.map { |item| item['label'] }
+    @normalized_project_urls || report.dataset.items.map { |item| item['label'] }
   end
 
   def algorithm
@@ -102,7 +102,7 @@ class CustomAnalyzeReportServer
   end
 
   def execute
-    # validate!
+    validate!
 
     status = check_task_status
 
@@ -122,12 +122,12 @@ class CustomAnalyzeReportServer
   private
 
   def validate!
-    project_urls.each do |url|
-      uri = Addressable::URI.parse(url)
-      domain = uri&.normalized_host
-      unless SUPPORT_DOMAINS.include?(domain)
-        raise ValidateFailed.new(I18n.t('analysis.validation.not_support', source: url))
-      end
+    # payload 固定 level=repo，所有 label 入队前必须规范化。
+    @normalized_project_urls = report.dataset.items.map do |item|
+      normalized = strict_normalize_repo_url(item['label'])
+      raise ValidateFailed.new(I18n.t('tpc.software_code_url_invalid')) if normalized.blank?
+
+      normalized
     end
   end
 

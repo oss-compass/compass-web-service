@@ -20,7 +20,7 @@ module Mutations
       dataset = nil
       report = nil
       projects = nil
-      login_required!(current_user)
+      custom_analyze_rate_limit!(current_user)
       raise GraphQL::ExecutionError.new I18n.t('lab_models.datasets_required') unless datasets.present?
 
       model = LabModel.find_by(id: model_id)

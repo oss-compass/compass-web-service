@@ -12,7 +12,7 @@ module Mutations
     def resolve(report_id: nil, project_url: nil, level: nil)
       current_user = context[:current_user]
 
-      login_required!(current_user)
+      custom_analyze_rate_limit!(current_user)
 
       report = LabModelReport.find_by(id: report_id)
 
