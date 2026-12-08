@@ -586,6 +586,256 @@ module Openapi
             end
           end
 
+          # 批量查用户头像（仅 github 用户索引；gitee/gitcode 用户无需头像信息）
+          def fetch_avatars(logins)
+            map = {}
+            return map if logins.empty?
+
+            [GithubEventContributor].each do |idx|
+              begin
+                resp = idx
+                         .must(terms: { 'login.keyword' => logins })
+                         .per(logins.length)
+                         .source(%w[login avatar_url])
+                         .execute
+                         .raw_response
+                (resp&.[]('hits')&.[]('hits') || []).each do |h|
+                  s = h['_source']
+                  map[s['login']] ||= s['avatar_url']
+                end
+              rescue StandardError => e
+                # 索引不存在（gitee）/ 查询超时等情况跳过，头像为 nil
+                Rails.logger.warn("avatar lookup skipped (#{idx.name}): #{e.message[0..100]}")
+              end
+            end
+            map
+          end
+
+          # issue 提交人是否机器人：GitHub App 约定的 [bot] 后缀 + 已知机器人账号
+          #（issue 索引的 user_data_bot 字段实际全为 0，不可用，按登录名识别）
+          def issue_bot?(login)
+            l = login.to_s.downcase
+            # [bot] 后缀（GitHub App 约定）+ -bot/_bot/-robot/_robot/-ci/_ci 后缀
+            # + 已知机器人账号 + 纯 bot/robot/ci
+            l.end_with?('[bot]', '-bot', '_bot', '-robot', '_robot', '-ci', '_ci') ||
+              %w[bot robot ci cann-robot gitcode-bot ohci1].include?(l)
+          end
+
+          # Issue 提交 Top10（include_bot: true 含机器人 / false 排除机器人）
+          # 返回每组：total_count、top10_total_ratio、items（login/avatar/count/ratio）
+          def issue_top10_data(project_urls, begin_date, end_date, include_bot: true, top_n: 10)
+            groups = expand_inputs_grouped(project_urls)
+
+            groups.map do |input, repos|
+              counts = Hash.new(0)
+              bot_counts = Hash.new(0)
+              total_all = 0
+              distinct_all = 0
+              truncated = false
+              platform_groups(repos, GiteeIssueEnrich, GithubIssueEnrich, GitcodeIssueEnrich).each do |idx, urls|
+                resp = idx
+                         .must(terms: { 'tag' => urls })
+                         .range(:created_at, gte: begin_date, lt: end_date)
+                         .per(0)
+                         .track_total_hits(true)
+                         .aggregate(by_user: { terms: { field: 'user_login', size: 1_000, order: { _count: 'desc' } } },
+                                    distinct_users: { cardinality: { field: 'user_login' } })
+                         .execute
+                         .raw_response
+                total_all += resp.dig('hits', 'total', 'value').to_i
+                distinct_all += resp.dig('aggregations', 'distinct_users', 'value').to_i
+                buckets = resp.dig('aggregations', 'by_user', 'buckets') || []
+                truncated = true if resp.dig('aggregations', 'distinct_users', 'value').to_i > buckets.length
+                buckets.each do |b|
+                  issue_bot?(b['key']) ? bot_counts[b['key']] += b['doc_count'] : counts[b['key']] += b['doc_count']
+                end
+              end
+
+              # 总人数（去重、跨平台同人合并）：桶内人数精确；单平台去重人数超 terms 桶上限（1000）时用 cardinality 兜底（近似）
+              bucket_non_bot = counts.keys.size
+              bucket_bots = bot_counts.keys.size
+              total_user_count =
+                if truncated
+                  include_bot ? distinct_all : distinct_all - bucket_bots
+                else
+                  include_bot ? bucket_non_bot + bucket_bots : bucket_non_bot
+                end
+              counts.merge!(bot_counts) if include_bot
+              total = include_bot ? total_all : total_all - bot_counts.values.sum
+              top10 = counts.sort_by { |_, c| -c }.first(top_n)
+              avatar_map = fetch_avatars(top10.map(&:first))
+              items = top10.map do |login, c|
+                { login: login, avatar_url: avatar_map[login], count: c,
+                  ratio: total.positive? ? (c.to_f / total).round(4) : 0 }
+              end
+              top10_count = top10.sum { |_, c| c }
+              { repo_url: input, total_count: total, total_user_count: total_user_count,
+                top10_total_ratio: total.positive? ? (top10_count.to_f / total).round(4) : 0,
+                items: items }
+            end
+          end
+
+          # 批量查用户头像 + 邮箱（仅 github 用户索引；与 issue/pr/commit 元数据的邮箱回填同口径）
+          def fetch_avatars_and_emails(logins)
+            map = {}
+            return map if logins.empty?
+
+            begin
+              resp = GithubEventContributor
+                       .must(terms: { 'login.keyword' => logins })
+                       .per(logins.length)
+                       .source(%w[login avatar_url email commit_email])
+                       .execute
+                       .raw_response
+              (resp&.[]('hits')&.[]('hits') || []).each do |h|
+                s = h['_source']
+                map[s['login']] = s['email'].presence || s['commit_email'].presence
+              end
+            rescue StandardError => e
+              Rails.logger.warn("avatar+email lookup skipped: #{e.message[0..100]}")
+            end
+            map
+          end
+
+          # PR 合并 Top10（include_bot: true 含机器人 / false 排除机器人）
+          # 合并动作按 merged_at 归期，合并人取 merge_author_login；
+          # bot 识别同 issue（[bot] 后缀 + 已知账号；merged_by_data_bot 字段实测全为 0，不可用）
+          def pr_merge_top10_data(project_urls, begin_date, end_date, include_bot: true, top_n: 10)
+            groups = expand_inputs_grouped(project_urls)
+
+            groups.map do |input, repos|
+              counts = Hash.new(0)
+              bot_counts = Hash.new(0)
+              total_all = 0
+              distinct_all = 0
+              truncated = false
+              platform_groups(repos, GiteePullEnrich, GithubPullEnrich, GitcodePullEnrich).each do |idx, urls|
+                resp = idx
+                         .must(terms: { 'tag' => urls })
+                         .range(:merged_at, gte: begin_date, lt: end_date)
+                         .per(0)
+                         .track_total_hits(true)
+                         .aggregate(by_user: { terms: { field: 'merge_author_login', size: 1_000, order: { _count: 'desc' } } },
+                                    distinct_users: { cardinality: { field: 'merge_author_login' } })
+                         .execute
+                         .raw_response
+                total_all += resp.dig('hits', 'total', 'value').to_i
+                distinct_all += resp.dig('aggregations', 'distinct_users', 'value').to_i
+                buckets = resp.dig('aggregations', 'by_user', 'buckets') || []
+                truncated = true if resp.dig('aggregations', 'distinct_users', 'value').to_i > buckets.length
+                buckets.each do |b|
+                  issue_bot?(b['key']) ? bot_counts[b['key']] += b['doc_count'] : counts[b['key']] += b['doc_count']
+                end
+              end
+
+              # 总人数口径同 issue Top10（桶内精确，超 1000 人/平台用 cardinality 兜底）
+              bucket_non_bot = counts.keys.size
+              bucket_bots = bot_counts.keys.size
+              total_user_count =
+                if truncated
+                  include_bot ? distinct_all : distinct_all - bucket_bots
+                else
+                  include_bot ? bucket_non_bot + bucket_bots : bucket_non_bot
+                end
+              counts.merge!(bot_counts) if include_bot
+              total = include_bot ? total_all : total_all - bot_counts.values.sum
+              top10 = counts.sort_by { |_, c| -c }.first(top_n)
+              avatar_map = fetch_avatars(top10.map(&:first))
+              items = top10.map do |login, c|
+                { login: login, avatar_url: avatar_map[login], count: c,
+                  ratio: total.positive? ? (c.to_f / total).round(4) : 0 }
+              end
+              top10_count = top10.sum { |_, c| c }
+              { repo_url: input, total_count: total, total_user_count: total_user_count,
+                top10_total_ratio: total.positive? ? (top10_count.to_f / total).round(4) : 0,
+                items: items }
+            end
+          end
+
+          # 评论 Top10（issue 评论 + commit 评论 + PR 评论；include_bot 控制是否含机器人）
+          # issue/PR 评论来自 *2 系列评论索引（一条评论一条记录），commit 评论暂无独立评论索引——
+          # xlsx 需求原文为 "issue评论+comment评论+pr评论"，其中 comment 评论即 commit 评论；
+          # commit 评论数据在 *2-gits 索引不存在，实际由 issue2 + pull2 两类评论构成
+          def comment_top10_data(project_urls, begin_date, end_date, include_bot: true, top_n: 10)
+            groups = expand_inputs_grouped(project_urls)
+
+            groups.map do |input, repos|
+              counts = Hash.new(0)
+              bot_counts = Hash.new(0)
+              total_all = 0
+              distinct_all = 0
+              truncated = false
+
+              {
+                'gitee.com' => [Gitee2IssueEnrich, Gitee2PullEnrich],
+                'github.com' => [Github2IssueEnrich, Github2PullEnrich],
+                'gitcode.com' => [Gitcode2IssueEnrich, Gitcode2PullEnrich]
+              }.each do |host, (issue2_idx, pull2_idx)|
+                urls = repos.select { |u| u.include?(host) }
+                next if urls.empty?
+
+                # issue 评论（排除主贴记录）
+                resp = issue2_idx
+                         .must(terms: { 'tag' => urls })
+                         .must(term: { 'sub_type' => 'issue_comment' })
+                         .range(:grimoire_creation_date, gte: begin_date, lt: end_date)
+                         .per(0)
+                         .track_total_hits(true)
+                         .aggregate(by_user: { terms: { field: 'user_login', size: 1_000, order: { _count: 'desc' } } },
+                                    distinct_users: { cardinality: { field: 'user_login' } })
+                         .execute
+                         .raw_response
+                total_all += resp.dig('hits', 'total', 'value').to_i
+                distinct_all += resp.dig('aggregations', 'distinct_users', 'value').to_i
+                buckets = resp.dig('aggregations', 'by_user', 'buckets') || []
+                truncated = true if resp.dig('aggregations', 'distinct_users', 'value').to_i > buckets.length
+                buckets.each do |b|
+                  issue_bot?(b['key']) ? bot_counts[b['key']] += b['doc_count'] : counts[b['key']] += b['doc_count']
+                end
+
+                # PR 评论（含普通评论与 diff 评审评论）
+                resp2 = pull2_idx
+                          .must(terms: { 'tag' => urls })
+                          .range(:comment_created_at, gte: begin_date, lt: end_date)
+                          .per(0)
+                          .track_total_hits(true)
+                          .aggregate(by_user: { terms: { field: 'user_login', size: 1_000, order: { _count: 'desc' } } },
+                                     distinct_users: { cardinality: { field: 'user_login' } })
+                          .execute
+                          .raw_response
+                total_all += resp2.dig('hits', 'total', 'value').to_i
+                distinct_all += resp2.dig('aggregations', 'distinct_users', 'value').to_i
+                buckets2 = resp2.dig('aggregations', 'by_user', 'buckets') || []
+                truncated = true if resp2.dig('aggregations', 'distinct_users', 'value').to_i > buckets2.length
+                buckets2.each do |b|
+                  issue_bot?(b['key']) ? bot_counts[b['key']] += b['doc_count'] : counts[b['key']] += b['doc_count']
+                end
+              end
+
+              # 总人数口径同 issue Top10（桶内精确，超 1000 人/平台用 cardinality 兜底）
+              bucket_non_bot = counts.keys.size
+              bucket_bots = bot_counts.keys.size
+              total_user_count =
+                if truncated
+                  include_bot ? distinct_all : distinct_all - bucket_bots
+                else
+                  include_bot ? bucket_non_bot + bucket_bots : bucket_non_bot
+                end
+              counts.merge!(bot_counts) if include_bot
+              total = include_bot ? total_all : total_all - bot_counts.values.sum
+              top10 = counts.sort_by { |_, c| -c }.first(top_n)
+              avatar_map = fetch_avatars(top10.map(&:first))
+              items = top10.map do |login, c|
+                { login: login, avatar_url: avatar_map[login], count: c,
+                  ratio: total.positive? ? (c.to_f / total).round(4) : 0 }
+              end
+              top10_count = top10.sum { |_, c| c }
+              { repo_url: input, total_count: total, total_user_count: total_user_count,
+                top10_total_ratio: total.positive? ? (top10_count.to_f / total).round(4) : 0,
+                items: items }
+            end
+          end
+
           # 华为 / 非华为 判定
           def huawei?(org)
             org.to_s.downcase.include?('huawei')
@@ -733,6 +983,44 @@ module Openapi
             data = groups.map { |input, repos| { repo_url: input, star_count: repos.sum { |r| count_by_repo[r] || 0 } } }
 
             { code: 201, data: { star_count: data } }
+          end
+
+          # ============ A5b Watch 数（与 star_count 同构，字段为 subscribers_count） ============
+          desc '某个时间范围项目 watch 数量', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+          end
+          post :watch_count do
+            groups = expand_inputs_grouped(params[:project_urls])
+            repo_urls = groups.sum([], &:last)
+            begin_date, end_date = time_range
+
+            # watch 事件索引（一条记录 = 一人 watch）：统计时间范围内每个仓库的 watch 事件数；
+            # gitee / gitcode 有 watch 索引，github API 已废弃 watch 无对应索引
+            count_by_repo = Hash.new(0)
+            [
+              [GiteeWatchEnrich, repo_urls.select { |u| u.include?('gitee.com') }],
+              [GitcodeWatchEnrich, repo_urls.select { |u| u.include?('gitcode.com') }]
+            ].each do |idx, urls|
+              next if urls.empty?
+
+              resp = idx
+                       .must(terms: { 'tag' => urls })
+                       .range(:grimoire_creation_date, gte: begin_date, lt: end_date)
+                       .per(0)
+                       .aggregate(by_repo: { terms: { field: 'tag', size: urls.length + 100 } })
+                       .execute
+                       .raw_response
+              (resp.dig('aggregations', 'by_repo', 'buckets') || []).each do |b|
+                count_by_repo[b['key']] += b['doc_count'].to_i
+              end
+            end
+
+            data = groups.map { |input, repos| { repo_url: input, watch_count: repos.sum { |r| count_by_repo[r] || 0 } } }
+
+            { code: 201, data: { watch_count: data } }
           end
 
           # ============ A6 Issue open/close/total 数 ============
@@ -972,6 +1260,7 @@ module Openapi
                   created_at: s['created_at'],
                   author: { login: s['user_login'], name: s['author_name'], email: nil, domain: s['author_domain'], organization: s['author_org_name'] },
                   closed_at: s['closed_at'],
+                  closed_by: nil,
                   assignee: { login: s['assignee_login'], name: s['assignee_name'], email: nil, domain: s['assignee_domain'], organization: s['assignee_org_name'] },
                   state: s['state'],
                   num_of_comments: s['num_of_comments_without_bot'],
@@ -981,6 +1270,8 @@ module Openapi
                 items_with_platform << [item, idx.name]
                 item_by_issue_id["#{idx.name}:#{s['id_in_repo']}"] = item if s['id_in_repo'].present?
                 logins_by_platform[idx.name] << s['user_login'] if s['user_login'].present?
+                # gitcode 关闭人回填的关联键：origin + id_in_repo → issue_closer 的 origin + number
+                item[:origin] = s['origin'] if idx.name == 'GitcodeIssueEnrich'
                 logins_by_platform[idx.name] << s['assignee_login'] if s['assignee_login'].present?
               end
             end
@@ -1065,8 +1356,124 @@ module Openapi
               end
             end
 
+            # 关闭人回填（gitcode）：issue_closer 索引按 origin + number 关联（number 为数值型，需 to_i）
+            gitcode_items = items_with_platform.select { |_, platform| platform == 'GitcodeIssueEnrich' }
+                                              .map(&:first).select { |it| it[:origin].present? && it[:closed_at].present? }
+            if gitcode_items.any?
+              begin
+                resp = GitcodeIssueCloser
+                         .must(terms: { 'origin' => gitcode_items.map { |it| it[:origin] }.uniq })
+                         .must(terms: { 'number' => gitcode_items.map { |it| it[:url].to_s.split('/').last.to_i }.reject(&:zero?) })
+                         .per(gitcode_items.size)
+                         .source(%w[origin number closed_by_login closed_by_name closed_at])
+                         .execute
+                         .raw_response
+                closer_map = {}
+                (resp&.[]('hits')&.[]('hits') || []).each do |h|
+                  c = h['_source']
+                  closer_map[[c['origin'], c['number'].to_s]] = c
+                end
+                # 关闭人邮箱：复用邮箱回填（github 用户索引的公开 email/commit_email，gitee/gitcode 多为 nil）
+                closer_avatar_email = fetch_avatars_and_emails(closer_map.values.map { |c| c['closed_by_login'] }.uniq)
+                gitcode_items.each do |it|
+                  num = it[:url].to_s.split('/').last.to_i
+                  c = closer_map[[it[:origin], num.to_s]]
+                  next unless c
+
+                  it[:closed_by] = { login: c['closed_by_login'], name: c['closed_by_name'], email: closer_avatar_email[c['closed_by_login']], closed_at: c['closed_at'] }
+                end
+              rescue StandardError => e
+                Rails.logger.warn("closed_by backfill skipped: #{e.message[0..100]}")
+              end
+            end
+            items.each { |it| it.delete(:origin) }
+
             { code: 201, data: items, count: total_count, page: params[:page],
               size: params[:size], total_page: (total_count.to_f / params[:size]).ceil }
+          end
+
+          # ============ A9b Issue 提交 Top10（含机器人） ============
+          desc '某个时间范围内 Issue 提交 Top10（含机器人）', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+            optional :top_num, type: Integer, desc: '取 Top N（默认 10）', default: 10
+          end
+          post :issue_top10 do
+            begin_date, end_date = time_range
+            data = issue_top10_data(params[:project_urls], begin_date, end_date, include_bot: true, top_n: params[:top_num] || 10)
+            { code: 201, data: { issue_top10: data } }
+          end
+
+          # ============ A9c Issue 提交 Top10（不含机器人） ============
+          desc '某个时间范围内 Issue 提交 Top10（不含机器人）', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+            optional :top_num, type: Integer, desc: '取 Top N（默认 10）', default: 10
+          end
+          post :issue_top10_exclude_bot do
+            begin_date, end_date = time_range
+            data = issue_top10_data(params[:project_urls], begin_date, end_date, include_bot: false, top_n: params[:top_num] || 10)
+            { code: 201, data: { issue_top10_exclude_bot: data } }
+          end
+
+          # ============ A9d PR 合并 Top10（含机器人） ============
+          desc '某个时间范围内 PR 合并 Top10（含机器人）', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+            optional :top_num, type: Integer, desc: '取 Top N（默认 10）', default: 10
+          end
+          post :pr_merge_top10 do
+            begin_date, end_date = time_range
+            data = pr_merge_top10_data(params[:project_urls], begin_date, end_date, include_bot: true, top_n: params[:top_num] || 10)
+            { code: 201, data: { pr_merge_top10: data } }
+          end
+
+          # ============ A9e PR 合并 Top10（不含机器人） ============
+          desc '某个时间范围内 PR 合并 Top10（不含机器人）', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+            optional :top_num, type: Integer, desc: '取 Top N（默认 10）', default: 10
+          end
+          post :pr_merge_top10_exclude_bot do
+            begin_date, end_date = time_range
+            data = pr_merge_top10_data(params[:project_urls], begin_date, end_date, include_bot: false, top_n: params[:top_num] || 10)
+            { code: 201, data: { pr_merge_top10_exclude_bot: data } }
+          end
+
+          # ============ A9f 个人评审（评论）Top10（含机器人） ============
+          desc '某个时间范围内个人评审 Top10（issue 评论 + commit 评论 + PR 评论，含机器人）', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+            optional :top_num, type: Integer, desc: '取 Top N（默认 10）', default: 10
+          end
+          post :comment_top10 do
+            begin_date, end_date = time_range
+            data = comment_top10_data(params[:project_urls], begin_date, end_date, include_bot: true, top_n: params[:top_num] || 10)
+            { code: 201, data: { comment_top10: data } }
+          end
+
+          # ============ A9g 个人评审（评论）Top10（不含机器人） ============
+          desc '某个时间范围内个人评审 Top10（issue 评论 + commit 评论 + PR 评论，不含机器人）', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+            optional :top_num, type: Integer, desc: '取 Top N（默认 10）', default: 10
+          end
+          post :comment_top10_exclude_bot do
+            begin_date, end_date = time_range
+            data = comment_top10_data(params[:project_urls], begin_date, end_date, include_bot: false, top_n: params[:top_num] || 10)
+            { code: 201, data: { comment_top10_exclude_bot: data } }
           end
 
           # ============ A11 PR 评审数 / 无评审数 / 总数 ============
@@ -1344,6 +1751,7 @@ module Openapi
                   created_at: s['created_at'],
                   author: { login: s['user_login'], name: s['author_name'], email: nil, domain: s['author_domain'], organization: s['author_org_name'] },
                   closed_at: s['closed_at'],
+                  closed_by: nil,
                   merged: s['merged'],
                   merged_at: s['merged_at'],
                   merge_author: { login: s['merge_author_login'], name: s['merge_author_name'], email: nil, organization: s['merge_author_org'] },
@@ -1354,6 +1762,8 @@ module Openapi
                 items_with_platform << [item, idx.name]
                 logins_by_platform[idx.name] << s['user_login'] if s['user_login'].present?
                 logins_by_platform[idx.name] << s['merge_author_login'] if s['merge_author_login'].present?
+                # gitcode 关闭人回填的关联键：origin + id_in_repo → issue_closer 的 origin + number
+                item[:origin] = s['origin'] if idx.name == 'GitcodePullEnrich'
                 item_by_pr_id["#{idx.name}:#{s['id_in_repo']}"] = item if s['id_in_repo'].present?
               end
             end
@@ -1470,6 +1880,49 @@ module Openapi
                 c[:author_email] = comment_email_by_login["#{platform}:#{c[:author_login]}"]
               end
             end
+
+            # 关闭人/合并人回填（gitcode）：gitcode-pull_actor 索引按 origin + number 关联
+            # （enriched 的 origin + id_in_repo → pull_actor 的 origin + number），一次查询同时拿到两套信息
+            gitcode_pr_items = items_with_platform.select { |_, platform| platform == 'GitcodePullEnrich' }
+                                                 .map(&:first).select { |it| it[:origin].present? }
+            if gitcode_pr_items.any?
+              begin
+                resp = GitcodePullActor
+                         .must(terms: { 'origin' => gitcode_pr_items.map { |it| it[:origin] }.uniq })
+                         .must(terms: { 'number' => gitcode_pr_items.map { |it| it[:url].to_s.split('/').last.to_i }.reject(&:zero?) })
+                         .per(gitcode_pr_items.size)
+                         .source(%w[origin number closed_by_login closed_by_name merged_by_login merged_by_name merged_at])
+                         .execute
+                         .raw_response
+                actor_map = {}
+                (resp&.[]('hits')&.[]('hits') || []).each do |h|
+                  a = h['_source']
+                  actor_map[[a['origin'], a['number'].to_s]] = a
+                end
+                # 关闭人/合并人邮箱（与 issue 元数据同口径：仅 github 用户索引的公开邮箱）
+                actor_logins = actor_map.values.flat_map { |a| [a['closed_by_login'], a['merged_by_login']] }.compact.uniq
+                actor_email = fetch_avatars_and_emails(actor_logins)
+                gitcode_pr_items.each do |it|
+                  num = it[:url].to_s.split('/').last.to_i
+                  a = actor_map[[it[:origin], num.to_s]]
+                  next unless a
+
+                  if it[:closed_at].present? && a['closed_by_login'].present?
+                    it[:closed_by] = { login: a['closed_by_login'], name: a['closed_by_name'],
+                                       email: actor_email[a['closed_by_login']], closed_at: it[:closed_at] }
+                  end
+                  if a['merged_by_login'].present?
+                    it[:merge_author] = { login: a['merged_by_login'], name: a['merged_by_name'],
+                                          email: actor_email[a['merged_by_login']],
+                                          organization: it[:merge_author][:organization],
+                                          merged_at: a['merged_at'] }
+                  end
+                end
+              rescue StandardError => e
+                Rails.logger.warn("pr actor backfill skipped: #{e.message[0..100]}")
+              end
+            end
+            items.each { |it| it.delete(:origin) }
 
             { code: 201, data: items, count: total_count, page: params[:page],
               size: params[:size], total_page: (total_count.to_f / params[:size]).ceil }
@@ -1668,6 +2121,42 @@ module Openapi
             { code: 201, data: { commit_lines_count: data } }
           end
 
+          # ============ A17b 代码增加量周期接口（月度/年度） ============
+          desc '周期内项目代码增加量（月度/年度）', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            requires :start_time, type: DateTime, desc: '开始时间', documentation: { param_type: 'body', example: '2024-01-01' }
+            requires :end_time, type: DateTime, desc: '结束时间', documentation: { param_type: 'body', example: '2026-11-01' }
+            requires :time_type, type: String, desc: '时间类型 month/year', documentation: { param_type: 'body', example: 'month' }
+            optional :branch, type: String, desc: '分支（默认空 = 统计所有分支）'
+          end
+          post :lines_added_count_period do
+            groups = expand_inputs_grouped(params[:project_urls])
+            repo_urls = groups.sum([], &:last)
+            begin_date, end_date = time_range
+            time_type = period_type
+            branch = params[:branch].presence
+
+            # 一次聚合拿到各仓库每周期的新增行数（histogram 只查 [begin, end)）
+            added_by_repo = Hash.new { |h, k| h[k] = Hash.new(0) }
+            platform_groups(repo_urls, GiteeGitEnrich, GithubGitEnrich, GitcodeGitEnrich).each do |idx, urls|
+              commit_count_period_data(idx, urls, begin_date, end_date, time_type, branch).each do |repo, series|
+                series.each { |item| added_by_repo[repo][item[:date]] += item[:lines_added] }
+              end
+            end
+
+            data = groups.map do |input, repos|
+              added = Hash.new(0)
+              repos.each do |r|
+                (added_by_repo[r] || {}).each { |d, v| added[d] += v }
+              end
+              { repo_url: input,
+                lines_added: added.sort_by { |d, _| d }.map { |d, v| { date: d, value: v } } }
+            end
+
+            { code: 201, data: { lines_added_count_period: data } }
+          end
+
           # ============ A18 华为/非华为贡献者提交次数 ============
           desc '华为/非华为贡献者提交次数', hidden: true, tags: ['starProjectV2'], success: { code: 201 }
           params do
@@ -1763,9 +2252,17 @@ module Openapi
               end
             end
 
-            data = repo_urls.map do |u|
-              s = stats[u]
-              { repo_url: u,
+            # 社区/项目聚合为一行（与其他接口一致，不拆分仓库）
+            data = groups.map do |input, repos|
+              s = { huawei_added: 0.0, huawei_removed: 0.0, total_added: 0.0, total_removed: 0.0 }
+              repos.each do |r|
+                st = stats[r]
+                s[:huawei_added] += st[:huawei_added]
+                s[:huawei_removed] += st[:huawei_removed]
+                s[:total_added] += st[:total_added]
+                s[:total_removed] += st[:total_removed]
+              end
+              { repo_url: input,
                 huawei_lines_added: s[:huawei_added].to_i,
                 huawei_lines_removed: s[:huawei_removed].to_i,
                 huawei_lines_changed: (s[:huawei_added] + s[:huawei_removed]).to_i,
@@ -1820,9 +2317,160 @@ module Openapi
               commit_counts_by_repo(idx, urls, begin_date, end_date, branch).each { |repo, c| counts[repo] += c[:total] }
             end
 
-            data = groups.map { |input, repos| { repo_url: input, commit_create_count: repos.sum { |r| counts[r] }, commit_comment_count: nil } }
+            # commit 评论数：{平台}-comment_info 索引，按 tag（带 .git）+ 评论时间归期
+            comment_counts = Hash.new(0)
+            {
+              'gitee.com' => GiteeCommentInfo,
+              'github.com' => GithubCommentInfo,
+              'gitcode.com' => GitcodeCommentInfo
+            }.each do |host, cidx|
+              urls = repo_urls.select { |u| u.include?(host) }
+              next if urls.empty?
+
+              begin
+                git_tags = urls.map { |u| u.sub(/\.git\z/, '') + '.git' }
+                resp = cidx
+                         .must(terms: { 'origin' => git_tags })
+                         .range(:created_at, gte: begin_date, lt: end_date)
+                         .per(0)
+                         .aggregate(by_repo: { terms: { field: 'origin', size: git_tags.length + 100 } })
+                         .execute
+                         .raw_response
+                (resp.dig('aggregations', 'by_repo', 'buckets') || []).each do |b|
+                  comment_counts[b['key'].to_s.sub(/\.git\z/, '')] += b['doc_count'].to_i
+                end
+              rescue StandardError => e
+                Rails.logger.warn("commit comment count skipped (#{host}): #{e.message[0..100]}")
+              end
+            end
+
+            data = groups.map do |input, repos|
+              { repo_url: input,
+                commit_create_count: repos.sum { |r| counts[r] },
+                commit_comment_count: repos.sum { |r| comment_counts[r] } }
+            end
 
             { code: 201, data: { commit_activity_count: data } }
+          end
+
+          # ============ A21b 周期内 commit 活动数（创建+评论）+ 总数 ============
+          desc '周期内 commit 数（创建+评论）+ commit 总数（创建+评论，从项目起始到当前周期截止时间）',
+               hidden: true, tags: ['starProjectV2'], success: { code: 201 }
+          params do
+            requires :project_urls, type: Array[String], desc: '项目地址'
+            optional :start_time, type: DateTime, desc: '开始时间'
+            optional :end_time, type: DateTime, desc: '结束时间'
+            optional :time_type, type: String, desc: '时间类型 week/month/year', default: 'week'
+            optional :branch, type: String, desc: '分支（不传则不过滤，统计采集到的全部提交）', default: nil
+          end
+          post :commit_activity_count_period do
+            groups = expand_inputs_grouped(params[:project_urls])
+            repo_urls = groups.sum([], &:last)
+            begin_date, end_date = time_range
+            time_type = period_type
+            branch = params[:branch].presence
+            interval = { 'year' => 'year', 'month' => 'month' }[time_type] || 'week'
+
+            # 创建：按周期 histogram（只查 [begin, end)），基线 = 项目初期 ~ begin 的累计 commit 数
+            create_by_repo = Hash.new { |h, k| h[k] = Hash.new(0) }
+            create_base_by_repo = Hash.new(0)
+            platform_groups(repo_urls, GiteeGitEnrich, GithubGitEnrich, GitcodeGitEnrich).each do |idx, urls|
+              commit_count_period_data(idx, urls, begin_date, end_date, time_type, branch).each do |repo, series|
+                series.each { |item| create_by_repo[repo][item[:date]] += item[:commits] }
+              end
+              commit_counts_by_repo(idx, urls, Time.parse('1970-01-01'), begin_date, branch)
+                .each { |repo, c| create_base_by_repo[repo] += c[:total] }
+            end
+
+            # 评论：{平台}-comment_info 按评论时间 created_at 分周期，基线 = begin 之前的累计评论数
+            # 注意：range 必须放在 query 里（comment_info 索引很大，只放聚合 filter 会超时）；
+            # 大社区按 50 个仓库分批，限制单次请求规模
+            comment_by_repo = Hash.new { |h, k| h[k] = Hash.new(0) }
+            comment_base_by_repo = Hash.new(0)
+            {
+              'gitee.com' => GiteeCommentInfo,
+              'github.com' => GithubCommentInfo,
+              'gitcode.com' => GitcodeCommentInfo
+            }.each do |host, cidx|
+              urls = repo_urls.select { |u| u.include?(host) }
+              next if urls.empty?
+
+              urls.each_slice(50) do |slice|
+                begin
+                  git_tags = slice.map { |u| u.sub(/\.git\z/, '') + '.git' }
+                  # 范围内：date_histogram 分周期
+                  resp = cidx
+                           .must(terms: { 'origin' => git_tags })
+                           .range(:created_at, gte: begin_date, lt: end_date)
+                           .per(0)
+                           .aggregate(
+                             by_repo: {
+                               terms: { field: 'origin', size: git_tags.length + 10 },
+                               aggs: { over_time: { date_histogram: { field: :created_at, calendar_interval: interval, min_doc_count: 1 } } }
+                             }
+                           )
+                           .execute
+                           .raw_response
+                  (resp.dig('aggregations', 'by_repo', 'buckets') || []).each do |rb|
+                    repo = rb['key'].to_s.sub(/\.git\z/, '')
+                    (rb.dig('over_time', 'buckets') || []).each do |b|
+                      comment_by_repo[repo][period_key(b['key_as_string'], time_type)] += b['doc_count'].to_i
+                    end
+                  end
+                  # 基线：begin 之前的累计评论数
+                  resp2 = cidx
+                            .must(terms: { 'origin' => git_tags })
+                            .range(:created_at, gte: Time.parse('1970-01-01'), lt: begin_date)
+                            .per(0)
+                            .aggregate(by_repo: { terms: { field: 'origin', size: git_tags.length + 10 } })
+                            .execute
+                            .raw_response
+                  (resp2.dig('aggregations', 'by_repo', 'buckets') || []).each do |rb|
+                    comment_base_by_repo[rb['key'].to_s.sub(/\.git\z/, '')] += rb['doc_count'].to_i
+                  end
+                rescue StandardError => e
+                  Rails.logger.warn("commit comment period skipped (#{host}): #{e.message[0..100]}")
+                end
+              end
+            end
+
+            data = groups.map do |input, repos|
+              created = Hash.new(0)
+              commented = Hash.new(0)
+              create_base = 0
+              comment_base = 0
+              repos.each do |r|
+                (create_by_repo[r] || {}).each { |d, v| created[d] += v }
+                (comment_by_repo[r] || {}).each { |d, v| commented[d] += v }
+                create_base += create_base_by_repo[r]
+                comment_base += comment_base_by_repo[r]
+              end
+
+              # 周期序列：new = 当期创建+评论，total = 项目起始累计到该周期截止；无数据周期补 0
+              all_dates = (created.keys | commented.keys).sort_by { |d| Time.parse(d) }
+              first_period = all_dates.empty? ? period_key(begin_date.to_s, time_type) : all_dates.first
+              dates = [first_period]
+              cursor = Date.parse(first_period)
+              last_period = Date.parse(period_key((end_date - 1.day).to_s, time_type))
+              while (cursor = next_period_end(cursor, time_type)) <= last_period
+                dates << cursor.to_s
+              end
+
+              run_create = create_base
+              run_comment = comment_base
+              items = dates.map do |d|
+                nc = created[d] || 0
+                nm = commented[d] || 0
+                run_create += nc
+                run_comment += nm
+                { date: d, new_count: nc + nm, total_count: run_create + run_comment,
+                  new_commit_create_count: nc, new_commit_comment_count: nm,
+                  total_commit_create_count: run_create, total_commit_comment_count: run_comment }
+              end
+              { repo_url: input, items: items }
+            end
+
+            { code: 201, data: { commit_activity_count_period: data } }
           end
 
           # ============ A22 周期内 commit 数 + 总数 ============
@@ -1901,6 +2549,10 @@ module Openapi
 
             items = []
             total_count = 0 # 各平台命中总数累加（分页元信息）
+            # [item, 平台] 列表与 commit sha，用于回填评论
+            items_with_platform = []
+            page_hashes = []
+
             platform_groups(repo_urls, GiteeGitEnrich, GithubGitEnrich, GitcodeGitEnrich).each do |idx, urls|
               resp = idx.fetch_commit_page_by_repo_urls(urls, begin_date, end_date, branch, per: params[:size], page: params[:page])
               # 精确总数：复用 commit 过滤条件，track_total_hits(true) 解除 ES 1 万条上限
@@ -1910,7 +2562,7 @@ module Openapi
               hits = resp&.[]('hits')&.[]('hits') || []
               hits.each do |data|
                 s = data['_source']
-                items << {
+                item = {
                   repo_url: s['tag'].to_s.sub(/\.git\z/, ''),
                   hash: s['hash'],
                   message: s['message'],
@@ -1918,8 +2570,63 @@ module Openapi
                   author: { name: s['author_name'], email: s['author_email'], domain: s['author_domain'], organization: s['author_org_name'] },
                   committer: { name: s['committer_name'], email: s['committer_email'], domain: s['committer_domain'] },
                   lines_added: s['lines_added'],
-                  lines_removed: s['lines_removed']
+                  lines_removed: s['lines_removed'],
+                  comments: []
                 }
+                items << item
+                items_with_platform << [item, idx.name]
+                page_hashes << s['hash'] if s['hash'].present?
+              end
+            end
+
+            # 评论回填：{平台}-comment_info 索引，关联键 origin（带 .git 后缀）+ hash（commit sha）
+            if page_hashes.any?
+              comment_info_by_platform = {
+                'GiteeGitEnrich' => [GiteeCommentInfo, repo_urls.select { |u| u.include?('gitee.com') }],
+                'GithubGitEnrich' => [GithubCommentInfo, repo_urls.select { |u| u.include?('github.com') }],
+                'GitcodeGitEnrich' => [GitcodeCommentInfo, repo_urls.select { |u| u.include?('gitcode.com') }]
+              }
+              email_by_login = {}
+
+              comment_info_by_platform.each do |platform, (cidx, _platform_urls)|
+                idx_items = items_with_platform.select { |_, p| p == platform }.map(&:first)
+                next if idx_items.empty?
+
+                hashes = idx_items.map { |it| it[:hash] }.compact.uniq
+                next if hashes.empty?
+
+                begin
+                  resp = cidx
+                           .must(terms: { 'hash' => hashes })
+                           .sort(created_at: :asc)
+                           .per([hashes.size * 50, 1000].min)
+                           .source(%w[hash author_login author_name body created_at])
+                           .execute
+                           .raw_response
+                  by_hash = Hash.new { |h, k| h[k] = [] }
+                  (resp&.[]('hits')&.[]('hits') || []).each do |h|
+                    c = h['_source']
+                    by_hash[c['hash']] << c
+                  end
+                  # 评论人邮箱（github 用户索引公开邮箱，同 issue/pr 口径）
+                  logins = by_hash.values.flatten.map { |c| c['author_login'] }.compact.uniq
+                  email_by_login = fetch_avatars_and_emails(logins)
+                  idx_items.each do |it|
+                    next unless it[:hash]
+
+                    by_hash[it[:hash]].each do |c|
+                      it[:comments] << {
+                        author_login: c['author_login'],
+                        author_name: c['author_name'],
+                        author_email: email_by_login[c['author_login']],
+                        content: c['body'],
+                        commented_at: c['created_at']
+                      }
+                    end
+                  end
+                rescue StandardError => e
+                  Rails.logger.warn("commit comment backfill skipped (#{platform}): #{e.message[0..100]}")
+                end
               end
             end
 
