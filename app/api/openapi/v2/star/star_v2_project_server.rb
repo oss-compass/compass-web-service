@@ -661,7 +661,7 @@ module Openapi
                   include_bot ? bucket_non_bot + bucket_bots : bucket_non_bot
                 end
               counts.merge!(bot_counts) if include_bot
-              total = include_bot ? total_all : total_all - bot_counts.values.sum
+              total = include_bot ? total_all : counts.values.sum
               top10 = counts.sort_by { |_, c| -c }.first(top_n)
               avatar_map = fetch_avatars(top10.map(&:first))
               items = top10.map do |login, c|
@@ -738,7 +738,8 @@ module Openapi
                   include_bot ? bucket_non_bot + bucket_bots : bucket_non_bot
                 end
               counts.merge!(bot_counts) if include_bot
-              total = include_bot ? total_all : total_all - bot_counts.values.sum
+
+              total = include_bot ? total_all : counts.values.sum
               top10 = counts.sort_by { |_, c| -c }.first(top_n)
               avatar_map = fetch_avatars(top10.map(&:first))
               items = top10.map do |login, c|
@@ -822,7 +823,8 @@ module Openapi
                   include_bot ? bucket_non_bot + bucket_bots : bucket_non_bot
                 end
               counts.merge!(bot_counts) if include_bot
-              total = include_bot ? total_all : total_all - bot_counts.values.sum
+
+              total = include_bot ? total_all : counts.values.sum
               top10 = counts.sort_by { |_, c| -c }.first(top_n)
               avatar_map = fetch_avatars(top10.map(&:first))
               items = top10.map do |login, c|
