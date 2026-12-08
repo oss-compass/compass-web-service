@@ -68,7 +68,7 @@ class TpcSoftwareMetricServer
     raise GraphQL::ExecutionError.new result[:message] unless result[:status]
   end
 
-  def analyze_metric_by_tpc_service(report_id, report_metric_id, oh_commit_sha, report_type)
+  def analyze_metric_by_tpc_service(report_id, report_metric_id, oh_commit_sha, report_type, version_number: nil)
     token = tpc_service_token
     case report_type
     when Report_Type_Selection, Report_Type_Sandbox, Report_Type_Other
@@ -78,16 +78,18 @@ class TpcSoftwareMetricServer
                     maintainers-checker build-doc-checker api-doc-checker readme-opensource-checker
                     changed-files-since-commit-detector oat-scanner]
     end
+    task_metadata = {
+      report_id: report_id,
+      report_metric_id: report_metric_id,
+      report_type: report_type
+    }
+    task_metadata[:version_number] = version_number if version_number.present?
     payload = {
       commands: commands,
       project_url: "#{normalized_repo_url}.git",
       callback_url: TPC_SERVICE_CALLBACK_URL,
       commit_hash: oh_commit_sha,
-      task_metadata: {
-        report_id: report_id,
-        report_metric_id: report_metric_id,
-        report_type: report_type
-      }
+      task_metadata: task_metadata
     }
     result = base_post_request("opencheck", payload, token: token)
     Rails.logger.info("analyze metric by tpc service info: #{result}")
@@ -632,10 +634,10 @@ class TpcSoftwareMetricServer
   end
 
 
-  def save_opencheck_raw_callback(command_list, scan_results)
+  def save_opencheck_raw_callback(command_list, scan_results, version_number = nil)
     command_list.each do |command|
       command_result = scan_results.dig(command) || {}
-      OpencheckRaw.save_opencheck_raw(command, command_result, @project_url)
+      OpencheckRaw.save_opencheck_raw(command, command_result, @project_url, version_number)
     end
   end
 

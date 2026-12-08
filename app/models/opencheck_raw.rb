@@ -38,7 +38,7 @@ class OpencheckRaw < BaseMetric
     Rails.logger.error "[OpenSearch] Index operation error: #{e.class}: #{e.message}"
   end
 
-  def self.save_opencheck_raw(command, command_result, project_url)
+  def self.save_opencheck_raw(command, command_result, project_url, version_number = nil)
     ensure_index
 
 
@@ -51,6 +51,7 @@ class OpencheckRaw < BaseMetric
       id: SecureRandom.uuid,
       status: "success"
     }
+    document_hash[:version_number] = version_number if version_number.present?
 
     options = {
       index: index_name

@@ -98,7 +98,7 @@ class ApplicationController < ActionController::Base
 
     metric_server = TpcSoftwareMetricServer.new({ project_url: project_url.sub(/\.git\z/i, "") })
     # 将所有openchecker内容保存到Opensearch
-    metric_server.save_opencheck_raw_callback(command_list, scan_results)
+    metric_server.save_opencheck_raw_callback(command_list, scan_results, version_number)
 
     if report_type == TpcSoftwareMetricServer::Report_Type_Selection
       metric_server.tpc_software_selection_callback(command_list, scan_results, report_id, report_metric_id)

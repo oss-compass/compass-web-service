@@ -58,6 +58,11 @@
 #  security_history_vulnerability_detail    :string(5000)
 #  upstream_collaboration_strategy          :bigint
 #  upstream_collaboration_strategy_detail   :string(255)
+#  tag                                      :string(255)
+#
+# Indexes
+#
+#  idx_tpc_report_metrics_on_report_and_tag  (tpc_software_report_id,tpc_software_report_type,tag)
 #
 class TpcSoftwareReportMetric < ApplicationRecord
 

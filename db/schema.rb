@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_04_16_122723) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_02_160000) do
   create_table "access_tokens", charset: "utf8mb4", collation: "utf8mb4_general_ci", force: :cascade do |t|
     t.string "token", null: false
     t.integer "user_id", null: false
@@ -850,7 +850,9 @@ ActiveRecord::Schema[7.1].define(version: 2026_04_16_122723) do
     t.string "upstream_communication_link"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "version_number"
     t.index ["short_code"], name: "index_tpc_software_other_reports_on_short_code", unique: true
+    t.index ["subject_id", "code_url", "version_number"], name: "idx_other_reports_on_subject_code_url_version"
   end
 
   create_table "tpc_software_report_metric_raws", charset: "utf8mb4", collation: "utf8mb4_general_ci", force: :cascade do |t|
@@ -937,6 +939,8 @@ ActiveRecord::Schema[7.1].define(version: 2026_04_16_122723) do
     t.string "security_history_vulnerability_detail", limit: 5000
     t.bigint "upstream_collaboration_strategy"
     t.string "upstream_collaboration_strategy_detail"
+    t.string "tag"
+    t.index ["tpc_software_report_id", "tpc_software_report_type", "tag"], name: "idx_tpc_report_metrics_on_report_and_tag"
   end
 
   create_table "tpc_software_sandbox_report_metric_raws", charset: "utf8mb4", collation: "utf8mb4_general_ci", force: :cascade do |t|

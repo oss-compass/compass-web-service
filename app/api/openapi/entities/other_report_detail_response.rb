@@ -24,7 +24,9 @@ module Openapi
         upstream_collaboration_strategy
       ].freeze
 
-      expose :id, :status, documentation: { type: 'String', desc: 'metric status / 指标状态: progress, again_progress, success' }
+      expose :id, :status
+      expose :tag, documentation: { type: 'String', desc: 'git tag name, null for default scan / 所属 tag，默认扫描为 null' }
+      expose :updated_at, documentation: { type: 'String', desc: 'metric updated at / 指标更新时间' }
       expose(*SCORE_COLUMNS, documentation: { type: 'Integer', desc: 'metric score, 0-10 / 指标得分' })
       expose :details, documentation: { type: 'JSON', desc: 'metric score details(JSON parsed) / 指标得分明细' } do |metric|
         SCORE_COLUMNS.each_with_object({}) do |column, hash|
@@ -41,29 +43,24 @@ module Openapi
 
     class OtherReportDetail < Grape::Entity
       expose :id, :report_type, :short_code, :name
-      expose :tpc_software_sig_id
-      expose :sig_name, documentation: { type: 'String', desc: 'sig name / SIG 名称' }
       expose :release, :release_time
-      expose :manufacturer, :website_url, :code_url, :programming_language
+      expose :manufacturer, :website_url, :code_url
       expose :code_count, :license
       expose :vulnerability_disclosure, :vulnerability_response, :adaptation_method
       expose :oh_commit_sha
       expose :upstream_collaboration_strategy, :upstream_communication_link, :report_category
+      expose :version_number, documentation: { type: 'String', desc: 'report version(git tag), null for default scan / 报告版本即 tag，默认扫描为 null', example: 'v1.0.0' }
       expose :user_id
       expose :user_name, documentation: { type: 'String', desc: 'creator user name / 创建人用户名' }
       expose :created_at, :updated_at
-      expose :metric, using: Entities::OtherReportMetricDetail, documentation: { type: 'Entities::OtherReportMetricDetail', desc: 'report metric(default version) / 报告指标(默认版本)' } do |report|
-        report.tpc_software_report_metrics.where(version: TpcSoftwareReportMetric::Version_Default).first
+      expose :metric, using: Entities::OtherReportMetricDetail, documentation: { type: 'Entities::OtherReportMetricDetail', desc: 'primary metric(created with report, tag = creation version or null) / 主指标(随报告创建，tag 为创建版本或 null)' } do |report|
+        report.tpc_software_report_metrics.where(version: TpcSoftwareReportMetric::Version_Default).order(:id).first
       end
       expose :architecture_diagrams, using: Entities::OtherReportDiagramItem, documentation: { type: 'Entities::OtherReportDiagramItem', desc: 'architecture diagrams / 架构图列表', is_array: true } do |report|
         report.attachments
       end
 
       private
-
-      def sig_name
-        TpcSoftwareSig.find_by(id: object.tpc_software_sig_id)&.name
-      end
 
       def user_name
         User.find_by(id: object.user_id)&.name
