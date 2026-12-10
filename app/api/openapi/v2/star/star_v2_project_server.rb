@@ -621,6 +621,59 @@ module Openapi
               %w[bot robot ci cann-robot gitcode-bot ohci1].include?(l)
           end
 
+          # gitcode 讨论（社区发帖 + 讨论评论）参与人：按新分层规则计入 D0 与 D1；
+          def gitcode_discussion_participants(repo_urls, begin_date, end_date)
+            logins = Set.new
+            gitcode_repos = repo_urls.select { |u| u.include?('gitcode.com') }
+            return logins if gitcode_repos.empty?
+
+            repo_fulls = gitcode_repos.map { |u| u.sub(%r{https?://gitcode\.com/}, '').sub(/\.git\z/, '') }
+                                      .select { |r| r.include?('/') }.uniq
+            return logins if repo_fulls.empty?
+
+            [GitcodeDiscussion, GitcodeDiscussionComment].each do |idx|
+              begin
+                resp = idx
+                         .must(terms: { 'repo_full' => repo_fulls })
+                         .range(:created_at, gte: begin_date, lt: end_date)
+                         .per(0)
+                         .aggregate(by_author: { terms: { field: 'author_login', size: 1_000 } })
+                         .execute
+                         .raw_response
+                (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
+                  login = b['key'].to_s
+                  logins << login if login.present? && !issue_bot?(login)
+                end
+              rescue StandardError => e
+                Rails.logger.warn("discussion participants skipped: #{e.message[0..100]}")
+              end
+            end
+            logins
+          end
+
+          # D2：被合并 PR 的创建者（merged_at ∈ [begin, end)，取 PR 作者 user_login，排除机器人）
+          def merged_pr_creators(repo_urls, begin_date, end_date)
+            logins = Set.new
+            platform_groups(repo_urls, GiteePullEnrich, GithubPullEnrich, GitcodePullEnrich).each do |idx, urls|
+              begin
+                resp = idx
+                         .must(terms: { 'tag' => urls })
+                         .range(:merged_at, gte: begin_date, lt: end_date)
+                         .per(0)
+                         .aggregate(by_author: { terms: { field: 'user_login', size: 5_000 } })
+                         .execute
+                         .raw_response
+                (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
+                  login = b['key'].to_s
+                  logins << login if login.present? && !issue_bot?(login)
+                end
+              rescue StandardError => e
+                Rails.logger.warn("merged pr creators skipped: #{e.message[0..100]}")
+              end
+            end
+            logins
+          end
+
           # Issue 提交 Top10（include_bot: true 含机器人 / false 排除机器人）
           # 返回每组：total_count、top10_total_ratio、items（login/avatar/count/ratio）
           def issue_top10_data(project_urls, begin_date, end_date, include_bot: true, top_n: 10)
@@ -1951,8 +2004,22 @@ module Openapi
                 acc[:non_huawei].merge(r[:non_huawei])
                 acc[:d0].merge(r[:d0])
                 acc[:d1].merge(r[:d1])
-                acc[:d2].merge(r[:d2])
                 truncated ||= r[:truncated]
+              end
+
+              # D2：被合并 PR 的创建者
+              acc[:d2].merge(merged_pr_creators(repos, begin_date, end_date))
+
+              # 社区发帖、讨论参与人：D0/D1 均计入
+              discussion_logins = gitcode_discussion_participants(repos, begin_date, end_date)
+              unless discussion_logins.empty?
+                acc[:d0].merge(discussion_logins)
+                acc[:d1].merge(discussion_logins)
+                discussion_logins.each do |l|
+                  next if acc[:huawei].include?(l)
+
+                  acc[:non_huawei] << l
+                end
               end
 
               result = { repo_url: input,
