@@ -633,13 +633,12 @@ module Openapi
 
             [GitcodeDiscussion, GitcodeDiscussionComment].each do |idx|
               begin
-                resp = idx
-                         .must(terms: { 'repo_full' => repo_fulls })
-                         .range(:created_at, gte: begin_date, lt: end_date)
-                         .per(0)
-                         .aggregate(by_author: { terms: { field: 'author_login', size: 1_000 } })
-                         .execute
-                         .raw_response
+                resp = es_with_retry(idx) do |c|
+                  c.must(terms: { 'repo_full' => repo_fulls })
+                   .range(:created_at, gte: begin_date, lt: end_date)
+                   .per(0)
+                   .aggregate(by_author: { terms: { field: 'author_login', size: 20_000 } })
+                end
                 (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
                   login = b['key'].to_s
                   logins << login if login.present? && !issue_bot?(login)
@@ -652,17 +651,29 @@ module Openapi
           end
 
           # D2：被合并 PR 的创建者（merged_at ∈ [begin, end)，取 PR 作者 user_login，排除机器人）
+          def es_with_retry(criteria, attempts: 2)
+            begin
+              yield(criteria).execute.raw_response
+            rescue SearchFlip::TimeoutError => e
+              attempts -= 1
+              raise e if attempts <= 0
+
+              Rails.logger.warn("es retry after timeout: #{e.message[0..80]}")
+              sleep 5
+              retry
+            end
+          end
+
           def merged_pr_creators(repo_urls, begin_date, end_date)
             logins = Set.new
             platform_groups(repo_urls, GiteePullEnrich, GithubPullEnrich, GitcodePullEnrich).each do |idx, urls|
               begin
-                resp = idx
-                         .must(terms: { 'tag' => urls })
-                         .range(:merged_at, gte: begin_date, lt: end_date)
-                         .per(0)
-                         .aggregate(by_author: { terms: { field: 'user_login', size: 5_000 } })
-                         .execute
-                         .raw_response
+                resp = es_with_retry(idx) do |c|
+                  c.must(terms: { 'tag' => urls })
+                   .range(:merged_at, gte: begin_date, lt: end_date)
+                   .per(0)
+                   .aggregate(by_author: { terms: { field: 'user_login', size: 10_000 } })
+                end
                 (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
                   login = b['key'].to_s
                   logins << login if login.present? && !issue_bot?(login)
@@ -672,6 +683,41 @@ module Openapi
               end
             end
             logins
+          end
+
+
+          def watch_participants(repo_urls, begin_date, end_date)
+            logins = Set.new
+            hw = Set.new
+            [
+              [GiteeWatchEnrich, repo_urls.select { |u| u.include?('gitee.com') }, false],
+              [GitcodeWatchEnrich, repo_urls.select { |u| u.include?('gitcode.com') }, true]
+            ].each do |idx, urls, has_domain|
+              next if urls.empty?
+
+              begin
+                by_author = { terms: { field: 'user_login', size: 20_000 } }
+                if has_domain
+                  by_author[:aggs] = { domain: { terms: { field: 'user_domain', size: 3 } } }
+                end
+                resp = es_with_retry(idx) do |c|
+                  c.must(terms: { 'tag' => urls })
+                   .range(:grimoire_creation_date, gte: begin_date, lt: end_date)
+                   .per(0)
+                   .aggregate(by_author: by_author)
+                end
+                (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
+                  login = b['key'].to_s
+                  next if login.blank? || issue_bot?(login)
+
+                  logins << login
+                  hw << login if b.dig('domain', 'buckets', 0, 'key').to_s.downcase.include?('huawei')
+                end
+              rescue StandardError => e
+                Rails.logger.warn("watch participants skipped: #{e.message[0..100]}")
+              end
+            end
+            [logins, hw]
           end
 
           # Issue 提交 Top10（include_bot: true 含机器人 / false 排除机器人）
@@ -2010,24 +2056,31 @@ module Openapi
               # D2：被合并 PR 的创建者
               acc[:d2].merge(merged_pr_creators(repos, begin_date, end_date))
 
-              # 社区发帖、讨论参与人：D0/D1 均计入
+              # 社区发帖、讨论参与人：计入 D0/D1，且不与其他来源去重（人数直接相加，业务口径）
+              # watch 参与人：仅计入 D0（D1 不含 watch）；gitcode 按 user_domain 判华为
+              watch_logins, watch_hw = watch_participants(repos, begin_date, end_date)
+              unless watch_logins.empty?
+                acc[:d0].merge(watch_logins)
+                acc[:huawei].merge(watch_hw)
+              end
               discussion_logins = gitcode_discussion_participants(repos, begin_date, end_date)
-              unless discussion_logins.empty?
-                acc[:d0].merge(discussion_logins)
-                acc[:d1].merge(discussion_logins)
-                discussion_logins.each do |l|
-                  next if acc[:huawei].include?(l)
+              discussion_add = discussion_logins.size
 
-                  acc[:non_huawei] << l
-                end
+              # 华为/非华为按构造计数，保证 huawei + non_huawei == total 恒成立：
+              # 唯一人群（贡献者 ∪ watch）中华为集合计华为、其余计非华为；
+              # 每个讨论参与人在其归属桶再加 1（讨论不去重；无归属信息的计入非华为）
+              huawei_count = acc[:huawei].size
+              non_huawei_count = acc[:d0].size - huawei_count
+              discussion_logins.each do |l|
+                acc[:huawei].include?(l) ? huawei_count += 1 : non_huawei_count += 1
               end
 
               result = { repo_url: input,
-                         huawei_contributor_count: acc[:huawei].size,
-                         non_huawei_contributor_count: acc[:non_huawei].size,
-                         contributor_total_count: acc[:d0].size,
-                         d0_contributor_count: acc[:d0].size,
-                         d1_contributor_count: acc[:d1].size,
+                         huawei_contributor_count: huawei_count,
+                         non_huawei_contributor_count: non_huawei_count,
+                         contributor_total_count: acc[:d0].size + discussion_add,
+                         d0_contributor_count: acc[:d0].size + discussion_add,
+                         d1_contributor_count: acc[:d1].size + discussion_add,
                          d2_contributor_count: acc[:d2].size }
               result[:truncated] = true if truncated
               result
