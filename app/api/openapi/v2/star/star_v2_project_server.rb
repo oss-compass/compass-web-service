@@ -686,6 +686,35 @@ module Openapi
           end
 
 
+          def commit_comment_participants(repo_urls, begin_date, end_date)
+            logins = Set.new
+            {
+              'gitee.com' => GiteeCommentInfo,
+              'github.com' => GithubCommentInfo,
+              'gitcode.com' => GitcodeCommentInfo
+            }.each do |host, idx|
+              urls = repo_urls.select { |u| u.include?(host) }
+              next if urls.empty?
+
+              begin
+                git_tags = urls.map { |u| u.sub(/\.git\z/, '') + '.git' }
+                resp = es_with_retry(idx) do |c|
+                  c.must(terms: { 'origin' => git_tags })
+                   .range(:created_at, gte: begin_date, lt: end_date)
+                   .per(0)
+                   .aggregate(by_author: { terms: { field: 'author_login', size: 20_000 } })
+                end
+                (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
+                  login = b['key'].to_s
+                  logins << login if login.present? && !issue_bot?(login)
+                end
+              rescue StandardError => e
+                Rails.logger.warn("commit comment participants skipped (#{host}): #{e.message[0..100]}")
+              end
+            end
+            logins
+          end
+
           def watch_participants(repo_urls, begin_date, end_date)
             logins = Set.new
             hw = Set.new
@@ -2064,23 +2093,24 @@ module Openapi
                 acc[:huawei].merge(watch_hw)
               end
               discussion_logins = gitcode_discussion_participants(repos, begin_date, end_date)
-              discussion_add = discussion_logins.size
+              comment_logins = commit_comment_participants(repos, begin_date, end_date)
+              extra_add = discussion_logins.size + comment_logins.size
 
-              # 华为/非华为按构造计数，保证 huawei + non_huawei == total 恒成立：
-              # 唯一人群（贡献者 ∪ watch）中华为集合计华为、其余计非华为；
-              # 每个讨论参与人在其归属桶再加 1（讨论不去重；无归属信息的计入非华为）
+
               huawei_count = acc[:huawei].size
               non_huawei_count = acc[:d0].size - huawei_count
-              discussion_logins.each do |l|
-                acc[:huawei].include?(l) ? huawei_count += 1 : non_huawei_count += 1
+              [discussion_logins, comment_logins].each do |logins|
+                logins.each do |l|
+                  acc[:huawei].include?(l) ? huawei_count += 1 : non_huawei_count += 1
+                end
               end
 
               result = { repo_url: input,
                          huawei_contributor_count: huawei_count,
                          non_huawei_contributor_count: non_huawei_count,
-                         contributor_total_count: acc[:d0].size + discussion_add,
-                         d0_contributor_count: acc[:d0].size + discussion_add,
-                         d1_contributor_count: acc[:d1].size + discussion_add,
+                         contributor_total_count: acc[:d0].size + extra_add,
+                         d0_contributor_count: acc[:d0].size + extra_add,
+                         d1_contributor_count: acc[:d1].size + extra_add,
                          d2_contributor_count: acc[:d2].size }
               result[:truncated] = true if truncated
               result
