@@ -715,6 +715,113 @@ module Openapi
             logins
           end
 
+          # ---- 周期接口用：各追加数据源的参与人首次动作时间（无时间下界、< end_date）----
+
+          # 讨论参与人首次动作时间（发帖/评论取最早）：{login => Time}
+          def gitcode_discussion_first_seen(repo_urls, end_date)
+            result = {}
+            gitcode_repos = repo_urls.select { |u| u.include?('gitcode.com') }
+            return result if gitcode_repos.empty?
+
+            repo_fulls = gitcode_repos.map { |u| u.sub(%r{https?://gitcode\.com/}, '').sub(/\.git\z/, '') }
+                                      .select { |r| r.include?('/') }.uniq
+            return result if repo_fulls.empty?
+
+            [GitcodeDiscussion, GitcodeDiscussionComment].each do |idx|
+              begin
+                resp = es_with_retry(idx) do |c|
+                  c.must(terms: { 'repo_full' => repo_fulls })
+                   .range(:created_at, lt: end_date)
+                   .per(0)
+                   .aggregate(by_author: { terms: { field: 'author_login', size: 20_000 },
+                                           aggs: { first: { min: { field: 'created_at' } } } })
+                end
+                (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
+                  login = b['key'].to_s
+                  ms = b.dig('first', 'value').to_i
+                  next if login.blank? || issue_bot?(login) || ms <= 0
+
+                  t = Time.at(ms / 1000.0)
+                  result[login] = t if result[login].nil? || t < result[login]
+                end
+              rescue StandardError => e
+                Rails.logger.warn("discussion first seen skipped: #{e.message[0..100]}")
+              end
+            end
+            result
+          end
+
+          # commit 评论者首次评论时间（三平台）：{login => Time}
+          def commit_comment_first_seen(repo_urls, end_date)
+            result = {}
+            {
+              'gitee.com' => GiteeCommentInfo,
+              'github.com' => GithubCommentInfo,
+              'gitcode.com' => GitcodeCommentInfo
+            }.each do |host, idx|
+              urls = repo_urls.select { |u| u.include?(host) }
+              next if urls.empty?
+
+              begin
+                git_tags = urls.map { |u| u.sub(/\.git\z/, '') + '.git' }
+                resp = es_with_retry(idx) do |c|
+                  c.must(terms: { 'origin' => git_tags })
+                   .range(:created_at, lt: end_date)
+                   .per(0)
+                   .aggregate(by_author: { terms: { field: 'author_login', size: 20_000 },
+                                           aggs: { first: { min: { field: 'created_at' } } } })
+                end
+                (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
+                  login = b['key'].to_s
+                  ms = b.dig('first', 'value').to_i
+                  next if login.blank? || issue_bot?(login) || ms <= 0
+
+                  t = Time.at(ms / 1000.0)
+                  result[login] = t if result[login].nil? || t < result[login]
+                end
+              rescue StandardError => e
+                Rails.logger.warn("commit comment first seen skipped (#{host}): #{e.message[0..100]}")
+              end
+            end
+            result
+          end
+
+          # watch 参与人首次 watch 时间 + 华为域集合：[{login => Time}, Set]
+          def watch_first_seen(repo_urls, end_date)
+            result = {}
+            hw = Set.new
+            [
+              [GiteeWatchEnrich, repo_urls.select { |u| u.include?('gitee.com') }, false],
+              [GitcodeWatchEnrich, repo_urls.select { |u| u.include?('gitcode.com') }, true]
+            ].each do |idx, urls, has_domain|
+              next if urls.empty?
+
+              begin
+                by_author = { terms: { field: 'user_login', size: 20_000 },
+                              aggs: { first: { min: { field: 'grimoire_creation_date' } } } }
+                by_author[:aggs][:domain] = { terms: { field: 'user_domain', size: 3 } } if has_domain
+                resp = es_with_retry(idx) do |c|
+                  c.must(terms: { 'tag' => urls })
+                   .range(:grimoire_creation_date, lt: end_date)
+                   .per(0)
+                   .aggregate(by_author: by_author)
+                end
+                (resp.dig('aggregations', 'by_author', 'buckets') || []).each do |b|
+                  login = b['key'].to_s
+                  ms = b.dig('first', 'value').to_i
+                  next if login.blank? || issue_bot?(login) || ms <= 0
+
+                  t = Time.at(ms / 1000.0)
+                  result[login] = t if result[login].nil? || t < result[login]
+                  hw << login if b.dig('domain', 'buckets', 0, 'key').to_s.downcase.include?('huawei')
+                end
+              rescue StandardError => e
+                Rails.logger.warn("watch first seen skipped: #{e.message[0..100]}")
+              end
+            end
+            [result, hw]
+          end
+
           def watch_participants(repo_urls, begin_date, end_date)
             logins = Set.new
             hw = Set.new
@@ -2183,6 +2290,15 @@ module Openapi
             data = groups.each_with_index.map do |(input, repos), gi|
               seen = first_seen_by_group[gi] || {}
 
+              # watch 参与人并入唯一人群（去重）：已作为贡献者出现的人不改变首次时间/归属，
+              # 纯 watcher 按其首次 watch 时间计入（gitcode 按 user_domain 判华为）
+              wf_seen, wf_hw = watch_first_seen(repos, end_date)
+              wf_seen.each do |login, t|
+                next if seen.key?(login)
+
+                seen[login] = { first: t, huawei: wf_hw.include?(login) }
+              end
+
               # 按周期归集首次出现（从项目初期到 end，与 start_time 无关地累计），并拆分华为/非华为
               new_by_period = Hash.new(0)
               new_huawei = Hash.new(0)
@@ -2198,6 +2314,22 @@ module Openapi
                   key = period_key(t.iso8601, time_type)
                   new_by_period[key] += 1
                   e[:huawei] ? new_huawei[key] += 1 : new_non_huawei[key] += 1
+                end
+              end
+
+              # 追加型参与人（讨论 + commit 评论，不去重）：每个参与人按其在该数据源的
+              # 首次动作时间归期 +1（周期内新增与基线同理）；归属桶按唯一人群的华为标记，
+              # 无归属信息计入非华为
+              extra_entries = [] # [login, first_time]（每个数据源各自计一次）
+              gitcode_discussion_first_seen(repos, end_date).each { |l, t| extra_entries << [l, t] }
+              commit_comment_first_seen(repos, end_date).each { |l, t| extra_entries << [l, t] }
+              extra_entries.each do |login, t|
+                if t < begin_date
+                  baseline += 1
+                else
+                  key = period_key(t.iso8601, time_type)
+                  new_by_period[key] += 1
+                  seen[login]&.[](:huawei) ? new_huawei[key] += 1 : new_non_huawei[key] += 1
                 end
               end
 
