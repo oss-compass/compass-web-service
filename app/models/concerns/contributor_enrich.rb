@@ -6,11 +6,8 @@ module ContributorEnrich
   MAX_PER_PAGE = 8000
   # 贡献者分层计数上限（ES max_buckets 65536 以内）；D0/D1/D2 与华为/非华为同源同上限
   TIER_MAX = 30_000
-  # D0/D1/D2 分层口径（2026-12 修订）：
-  #   D0 = 原全部口径（contribution > 0 的全部贡献者）∪ 社区发帖/讨论参与人（调用方从讨论索引合并）
-  #   D1 = 原口径（排除仅有被动动作 star/fork 的贡献者）∪ 社区发帖/讨论参与人
-  #   D2 = 被合并 PR 的创建者（调用方从 PR 索引按 merged_at 归期计算，本方法不再返回 d2）
-  PASSIVE_CONTRIBUTION_TYPES = %w[star fork].freeze
+
+  D1_CONTRIBUTION_TYPES = %w[issue_creation issue_comments pr_creation pr_comments code_author].freeze
 
   class_methods do
     def fetch_contributors_list(repo_urls, begin_date, end_date, label: nil, level: nil)
@@ -318,7 +315,9 @@ module ContributorEnrich
                            }
                          },
                          non_passive: {
-                           filter: { bool: { must_not: { terms: { 'contribution_type_list.contribution_type.keyword' => PASSIVE_CONTRIBUTION_TYPES } } } }
+                           # D1 白名单：有任一主动贡献类型即计入（issue/PR/commit 的创建与评论）。
+                           # 不能用 must_not star/fork——那会把"既 star 又有主动贡献"的混合型用户整行排除（cann 实测少 3119 人）
+                           filter: { terms: { 'contribution_type_list.contribution_type.keyword' => D1_CONTRIBUTION_TYPES } }
                          }
                        }
                      }
