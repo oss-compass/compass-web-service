@@ -83,7 +83,7 @@ module Openapi
             raise I18n.t('basic.subject_not_exist') if subject.nil?
             tpc_software_other_report = TpcSoftwareOtherReport.find_by(subject_id: subject.id, code_url: code_url, version_number: version_number)
             raise I18n.t('tpc.software_report_already_exist') if tpc_software_other_report.present?
-            raise I18n.t('tpc.software_code_url_invalid') unless TpcSoftwareReportMetric.check_url(code_url)
+            # raise I18n.t('tpc.software_code_url_invalid') unless TpcSoftwareReportMetric.check_url(code_url)
 
             report = nil
             ActiveRecord::Base.transaction do
@@ -143,7 +143,9 @@ module Openapi
 
                   security_binary_artifact: nil,
                   security_vulnerability: nil,
-                  security_vulnerability_response: TpcSoftwareReportMetric.check_url(vulnerability_response) ? 10 : 6,
+                  # security_vulnerability_response: TpcSoftwareReportMetric.check_url(vulnerability_response) ? 10 : 6,
+                  security_vulnerability_response:10,
+                  security_vulnerability_response: 10,
                   security_vulnerability_disclosure: 6,  #delete
                   security_history_vulnerability: nil  #delete
                 }
