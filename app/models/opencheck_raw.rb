@@ -1,6 +1,25 @@
 class OpencheckRaw < BaseMetric
   include BaseModelMetric
 
+  # raw 回调保存使用专用短超时连接（默认 5 秒），
+  # 不拖慢 /api/tpc_software_callback 的关键路径（metric 更新），
+  def self.connection
+    @connection ||= begin
+      client = SearchFlip::HTTPClient.new
+      client = client.basic_auth(
+        user: ENV.fetch('OPENSEARCH_USER') { 'user' },
+        pass: ENV.fetch('OPENSEARCH_PASS') { 'pass' }
+      )
+      client = client.timeout(ENV.fetch('OPENSEARCH_RAW_SAVE_TIMEOUT', 5).to_i)
+      conn = SearchFlip::Connection.new(
+        base_url: ENV.fetch('OPENSEARCH_URL') { 'http://localhost:9200' },
+        http_client: client
+      )
+      conn.define_singleton_method(:version) { "7.10.2" }
+      conn
+    end
+  end
+
   def self.index_name
     "opencheck_raw"
   end
