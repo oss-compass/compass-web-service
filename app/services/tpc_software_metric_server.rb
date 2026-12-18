@@ -284,6 +284,18 @@ class TpcSoftwareMetricServer
     end
   end
 
+  # 单个指标计算限时（默认 30 秒）
+  def merge_metric_bounded(metric_hash, timeout: ENV.fetch('TPC_METRIC_COMPUTE_TIMEOUT', 30).to_i, fallback: {})
+    result = Timeout.timeout(timeout) { yield }
+    metric_hash.merge!(result)
+  rescue Timeout::Error => e
+    Rails.logger.error("metric computation timeout (#{timeout}s), use fallback: #{e.message}")
+    metric_hash.merge!(fallback) if fallback.present?
+  rescue => e
+    Rails.logger.error("metric computation failed, use fallback: #{e.class}: #{e.message}")
+    metric_hash.merge!(fallback) if fallback.present?
+  end
+
   def tpc_software_other_callback(command_list, scan_results, report_id, report_metric_id)
     code_count = nil
     license = nil
@@ -310,23 +322,12 @@ class TpcSoftwareMetricServer
         metric_hash.merge!(TpcSoftwareReportMetric.get_ecology_dependency_acquisition(scan_results.dig(command) || {}))
       when "compass"
 
-        begin
-          metric_hash.merge!(TpcSoftwareReportMetric.get_compliance_dco(@project_url, oh_commit_sha))
-        rescue => e
-          Rails.logger.error("Error in get_compliance_dco: #{e.message}")
-        end
-
-        metric_hash.merge!(TpcSoftwareReportMetric.get_ecology_code_maintenance(@project_url))
-        metric_hash.merge!(TpcSoftwareReportMetric.get_ecology_community_support(@project_url))
-        metric_hash.merge!(TpcSoftwareReportMetric.get_upstream_collaboration_strategy(upstream_collaboration_strategy))
-
-        begin
-          metric_hash.merge!(TpcSoftwareReportMetric.get_security_history_vulnerability(@project_url))
-        rescue => e
-          Rails.logger.error("Error in get_security_history_vulnerability: #{e.message}")
-        end
-
-        metric_hash.merge!(TpcSoftwareReportMetric.get_lifecycle_version_lifecycle(@project_url))
+        merge_metric_bounded(metric_hash, fallback: { compliance_dco: 6 }) { TpcSoftwareReportMetric.get_compliance_dco(@project_url, oh_commit_sha) }
+        merge_metric_bounded(metric_hash, fallback: { ecology_code_maintenance: 0 }) { TpcSoftwareReportMetric.get_ecology_code_maintenance(@project_url) }
+        merge_metric_bounded(metric_hash, fallback: { ecology_community_support: 10 }) { TpcSoftwareReportMetric.get_ecology_community_support(@project_url) }
+        merge_metric_bounded(metric_hash, fallback: { upstream_collaboration_strategy: 10 }) { TpcSoftwareReportMetric.get_upstream_collaboration_strategy(upstream_collaboration_strategy) }
+        merge_metric_bounded(metric_hash, fallback: { security_history_vulnerability: 6 }) { TpcSoftwareReportMetric.get_security_history_vulnerability(@project_url) }
+        merge_metric_bounded(metric_hash, fallback: { lifecycle_version_lifecycle: 6 }) { TpcSoftwareReportMetric.get_lifecycle_version_lifecycle(@project_url) }
       when "oat-scanner"
         # no process
       else
