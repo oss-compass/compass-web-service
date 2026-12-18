@@ -23,7 +23,7 @@ class CustomAnalyzeServer
   end
 
   def project_urls
-    version.dataset.items.map { |item| item['label'] }
+    @normalized_project_urls || version.dataset.items.map { |item| item['label'] }
   end
 
   def algorithm
@@ -116,12 +116,11 @@ class CustomAnalyzeServer
   private
 
   def validate!
-    project_urls.each do |url|
-      uri = Addressable::URI.parse(url)
-      domain = uri&.normalized_host
-      unless SUPPORT_DOMAINS.include?(domain)
-        raise ValidateFailed.new(I18n.t('analysis.validation.not_support', source: url))
-      end
+    @normalized_project_urls = version.dataset.items.map do |item|
+      normalized = strict_normalize_repo_url(item['label'])
+      raise ValidateFailed.new(I18n.t('tpc.software_code_url_invalid')) if normalized.blank?
+
+      normalized
     end
   end
 

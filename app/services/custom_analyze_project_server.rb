@@ -103,7 +103,7 @@ class CustomAnalyzeProjectServer
   end
 
   def execute
-    # validate!
+    validate!
 
     status = check_task_status
 
@@ -123,12 +123,12 @@ class CustomAnalyzeProjectServer
   private
 
   def validate!
-    project_urls.each do |url|
-      uri = Addressable::URI.parse(url)
-      domain = uri&.normalized_host
-      unless SUPPORT_DOMAINS.include?(domain)
-        raise ValidateFailed.new(I18n.t('analysis.validation.not_support', source: url))
-      end
+    # repo 级或看起来像仓库 URL 的输入必须规范化，否则 `;cmd` 会原样入队。
+    if level.to_s == 'repo' || project.to_s.match?(%r{\Ahttps?://}i)
+      normalized = strict_normalize_repo_url(project)
+      raise ValidateFailed.new(I18n.t('tpc.software_code_url_invalid')) if normalized.blank?
+
+      @project = normalized
     end
   end
 
