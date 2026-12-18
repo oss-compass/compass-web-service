@@ -637,7 +637,11 @@ class TpcSoftwareMetricServer
   def save_opencheck_raw_callback(command_list, scan_results, version_number = nil)
     command_list.each do |command|
       command_result = scan_results.dig(command) || {}
-      OpencheckRaw.save_opencheck_raw(command, command_result, @project_url, version_number)
+      begin
+        OpencheckRaw.save_opencheck_raw(command, command_result, @project_url, version_number)
+      rescue => ex
+        Rails.logger.error("save_opencheck_raw_callback failed, command: #{command}, #{ex.class}: #{ex.message}")
+      end
     end
   end
 
