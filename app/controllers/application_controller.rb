@@ -92,8 +92,12 @@ class ApplicationController < ActionController::Base
     Rails.logger.info("tpc_software_callback info: command_list: #{command_list} project_url: #{project_url} task_metadata: #{task_metadata}")
 
     metric_server = TpcSoftwareMetricServer.new({project_url: project_url.gsub(".git", "")})
-    # 将所有openchecker内容保存到Opensearch
-    metric_server.save_opencheck_raw_callback(command_list, scan_results, version_number)
+    # 将所有openchecker内容保存到Opensearch（辅助数据：失败记录日志）
+    begin
+      metric_server.save_opencheck_raw_callback(command_list, scan_results, version_number)
+    rescue => ex
+      Rails.logger.error("tpc_software_callback save_opencheck_raw_callback failed: #{ex.class}: #{ex.message}")
+    end
 
     if report_type == TpcSoftwareMetricServer::Report_Type_Selection
       metric_server.tpc_software_selection_callback(command_list, scan_results, report_id, report_metric_id)
