@@ -23,7 +23,7 @@ module Mutations
         raise GraphQL::ExecutionError.new I18n.t('basic.subject_not_exist') if subject.nil?
         tpc_software_graduation_report = TpcSoftwareGraduationReport.find_by(subject_id: subject.id, code_url: software_report.code_url)
         raise GraphQL::ExecutionError.new I18n.t('tpc.software_report_already_exist') if tpc_software_graduation_report.present?
-        raise GraphQL::ExecutionError.new I18n.t('tpc.software_code_url_invalid') unless TpcSoftwareGraduationReportMetric.check_url(software_report.code_url)
+        # raise GraphQL::ExecutionError.new I18n.t('tpc.software_code_url_invalid') unless TpcSoftwareGraduationReportMetric.check_url(software_report.code_url)
 
         ActiveRecord::Base.transaction do
           software_report_data = software_report.as_json(except: [:architecture_diagrams])
