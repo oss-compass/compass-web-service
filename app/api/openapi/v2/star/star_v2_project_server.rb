@@ -498,12 +498,14 @@ module Openapi
 
           # 指标原始快照序列：时间范围内全部数据点，按快照日期（天）返回，同日多条取最新
           # 返回 { label => { "2026-09-07" => score } }
-          def metric_snapshot_series(indexer, labels, field, begin_date, end_date)
+          def metric_snapshot_series(indexer, labels, field, begin_date, end_date, type_filter: nil)
             result = Hash.new { |h, k| h[k] = {} }
             return result if labels.blank?
 
-            resp = indexer
-                     .must(terms: { 'label.keyword' => labels })
+            scope = indexer.must(terms: { 'label.keyword' => labels })
+            # 社区级指标取 software-artifact
+            scope = scope.must(term: { 'type.keyword' => type_filter }) if type_filter
+            resp = scope
                      .range(:grimoire_creation_date, gte: begin_date, lt: end_date)
                      .per(0)
                      .aggregate(
@@ -538,14 +540,15 @@ module Openapi
             result
           end
 
-          def get_index_last_data_agg(base_indexer, urls, field, begin_date, end_date)
+          def get_index_last_data_agg(base_indexer, urls, field, begin_date, end_date, type_filter: nil)
             safe_urls = Array(urls).flatten.compact.uniq.reject(&:blank?)
             return [] if safe_urls.empty?
 
             source_fields = field.is_a?(Array) ? field : [field]
 
-            criteria = base_indexer
-                         .must(terms: { 'label.keyword' => safe_urls })
+            criteria = base_indexer.must(terms: { 'label.keyword' => safe_urls })
+            criteria = criteria.must(term: { 'type.keyword' => type_filter }) if type_filter
+            criteria = criteria
                          .range(:grimoire_creation_date, gte: begin_date, lt: end_date)
                          .per(0)
 
@@ -2937,10 +2940,11 @@ module Openapi
               labels = expanded ? [get_community_name(input) || input].compact : repos
               labels = repos if labels.empty?
 
-              activities = get_index_last_data_agg(ActivityMetric, labels, ['label', 'activity_score'], begin_date, end_date)
-              community = get_index_last_data_agg(CommunityMetric, labels, ['label', 'community_support_score'], begin_date, end_date)
-              codequality = get_index_last_data_agg(CodequalityMetric, labels, ['label', 'code_quality_guarantee'], begin_date, end_date)
-              group = get_index_last_data_agg(GroupActivityMetric, labels, ['label', 'organizations_activity'], begin_date, end_date)
+              tf = expanded ? 'software-artifact' : nil
+              activities = get_index_last_data_agg(ActivityMetric, labels, ['label', 'activity_score'], begin_date, end_date, type_filter: tf)
+              community = get_index_last_data_agg(CommunityMetric, labels, ['label', 'community_support_score'], begin_date, end_date, type_filter: tf)
+              codequality = get_index_last_data_agg(CodequalityMetric, labels, ['label', 'code_quality_guarantee'], begin_date, end_date, type_filter: tf)
+              group = get_index_last_data_agg(GroupActivityMetric, labels, ['label', 'organizations_activity'], begin_date, end_date, type_filter: tf)
 
               raw = {}
               [activities, community, codequality, group].each do |items|
@@ -2975,10 +2979,11 @@ module Openapi
               labels = repos if labels.empty?
 
               label = labels.first
-              activity = metric_snapshot_series(ActivityMetric, [label], 'activity_score', begin_date, end_date)[label] || {}
-              community = metric_snapshot_series(CommunityMetric, [label], 'community_support_score', begin_date, end_date)[label] || {}
-              codequality = metric_snapshot_series(CodequalityMetric, [label], 'code_quality_guarantee', begin_date, end_date)[label] || {}
-              group_activity = metric_snapshot_series(GroupActivityMetric, [label], 'organizations_activity', begin_date, end_date)[label] || {}
+              tf = expanded ? 'software-artifact' : nil # 社区级滤 type，仓库级文档无 type 字段不过滤
+              activity = metric_snapshot_series(ActivityMetric, [label], 'activity_score', begin_date, end_date, type_filter: tf)[label] || {}
+              community = metric_snapshot_series(CommunityMetric, [label], 'community_support_score', begin_date, end_date, type_filter: tf)[label] || {}
+              codequality = metric_snapshot_series(CodequalityMetric, [label], 'code_quality_guarantee', begin_date, end_date, type_filter: tf)[label] || {}
+              group_activity = metric_snapshot_series(GroupActivityMetric, [label], 'organizations_activity', begin_date, end_date, type_filter: tf)[label] || {}
 
               dates = (activity.keys | community.keys | codequality.keys | group_activity.keys).sort_by { |d| Time.parse(d) }
               items = dates.map do |d|
